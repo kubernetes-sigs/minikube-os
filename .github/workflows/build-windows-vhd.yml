@@ -1,0 +1,102 @@
+name: Build and Upload Windows VHD
+
+on:
+  push:
+    branches:
+      - main
+      - user/vhd_pipeline_automation
+  workflow_dispatch:
+    inputs:
+      kubernetes_version:
+        description: 'Kubernetes version (optional, leave blank to use var-file)'
+        required: false
+        default: ''
+      windows_version:
+        description: 'Windows version (optional, leave blank to use var-file)'
+        required: false
+        default: ''
+      containerd_version:
+        description: 'Containerd version (optional, leave blank to use var-file)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-node-image-builder
+  cancel-in-progress: false
+
+jobs:
+  build-upload-vhd:
+    name: Build and Upload VHD
+    runs-on:
+      - self-hosted
+      - windows
+      - hyperv
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Display runner info
+        shell: powershell
+        run: |
+          Write-Host "Runner OS:        $env:RUNNER_OS"
+          Write-Host "Runner Labels:    $env:RUNNER_LABELS"
+          Write-Host "PowerShell Ed.:   $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+
+      - name: Ensure Packer and Azure CLI are installed
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($tool in @(
+            @{ Command = 'packer'; Package = 'packer' },
+            @{ Command = 'az'; Package = 'azure-cli' }
+          )) {
+            if (-not (Get-Command $tool.Command -ErrorAction SilentlyContinue)) {
+              if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+                throw "Install Chocolatey or preinstall $($tool.Command) on this runner."
+              }
+              choco install $tool.Package -y --no-progress
+              if ($LASTEXITCODE -ne 0) {
+                throw "Installing $($tool.Package) failed with exit code $LASTEXITCODE."
+              }
+              $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' +
+                [Environment]::GetEnvironmentVariable('PATH', 'User')
+              Get-Command $tool.Command -ErrorAction Stop | Out-Null
+            }
+          }
+
+      - name: Build VHD with Packer
+        id: build
+        shell: powershell
+        env:
+          KUBERNETES_VERSION: ${{ inputs.kubernetes_version || '' }}
+          WINDOWS_VERSION:    ${{ inputs.windows_version    || '' }}
+          CONTAINERD_VERSION: ${{ inputs.containerd_version    || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\Build-WindowsImage.ps1 `
+            -WindowsVersion $env:WINDOWS_VERSION `
+            -KubernetesVersion $env:KUBERNETES_VERSION `
+            -ContainerdVersion $env:CONTAINERD_VERSION
+
+      - name: Publish canonical disk to Azure Blob Storage
+        shell: powershell
+        env:
+          BUILD_RESULT_PATH: ${{ steps.build.outputs.result_path }}
+          AZURE_STORAGE_ACCOUNT: ${{ secrets.AZURE_STORAGE_ACCOUNT }}
+          AZURE_STORAGE_KEY: ${{ secrets.AZURE_STORAGE_KEY }}
+          AZURE_CONTAINER_NAME: ${{ secrets.AZURE_STORAGE_CONTAINER }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\Publish-WindowsImage.ps1 -ResultPath $env:BUILD_RESULT_PATH
+
+      - name: Upload build and publication logs
+        if: always() && steps.build.outputs.log_directory != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: packer-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.build.outputs.log_directory }}
+          if-no-files-found: warn
